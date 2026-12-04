@@ -52,6 +52,23 @@ function checkoutEvent(overrides: Record<string, unknown> = {}): string {
   });
 }
 
+function thinEvent(
+  type: string,
+  related: { id: string; type: string; url: string } | null,
+  id = 'evt_test_65UIRNU7G1XbhCfOim416TgmEI4ASQ3jHxXt8RFwXoeVwO',
+): string {
+  return JSON.stringify({
+    id,
+    object: 'v2.core.event',
+    type,
+    livemode: true,
+    created: '2026-12-01T10:20:00.000Z',
+    context: null,
+    reason: null,
+    related_object: related,
+  });
+}
+
 function subscriptionEvent(
   type: 'customer.subscription.updated' | 'customer.subscription.deleted',
 ): string {
@@ -335,6 +352,150 @@ describe('Stripe webhook security', () => {
     expect(response.status).toBe(200);
     expect(db.processStripeBillingEvent).toHaveBeenCalledWith(
       expect.objectContaining({
+        eventType: 'invoice.payment_failed',
+        plan: 'pro',
+        stripeSubscriptionId: 'sub_org_a',
+      }),
+    );
+  });
+
+  it('acknowledges a signed thin event the billing handler does not apply', async () => {
+    const response = await POST(
+      signedRequest(
+        thinEvent('v2.core.event_destination.ping', {
+          id: 'ed_test_ping',
+          type: 'v2.core.event_destination',
+          url: '/v2/core/event_destinations/ed_test_ping',
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ received: true, result: 'ignored' });
+    expect(db.processStripeBillingEvent).not.toHaveBeenCalled();
+    expect(stripe.checkout.sessions.retrieve).not.toHaveBeenCalled();
+  });
+
+  it('applies a signed thin Checkout notification by re-fetching the session', async () => {
+    const response = await POST(
+      signedRequest(
+        thinEvent('v1.checkout.session.completed', {
+          id: 'cs_test_1',
+          type: 'checkout.session',
+          url: '/v1/checkout/sessions/cs_test_1',
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ received: true, result: 'processed' });
+    expect(stripe.checkout.sessions.retrieve).toHaveBeenCalledWith('cs_test_1', {
+      expand: ['subscription'],
+    });
+    expect(db.processStripeBillingEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventId: 'evt_test_65UIRNU7G1XbhCfOim416TgmEI4ASQ3jHxXt8RFwXoeVwO',
+        eventType: 'checkout.session.completed',
+        organizationId: 'org-a',
+      }),
+    );
+  });
+
+  it('acknowledges a thin Checkout notification that belongs to another product', async () => {
+    vi.mocked(stripe.checkout.sessions.retrieve).mockResolvedValueOnce({
+      id: 'cs_clipsmart',
+      mode: 'subscription',
+      status: 'complete',
+      payment_status: 'paid',
+      client_reference_id: '3145349',
+      customer: 'cus_other',
+      subscription: 'sub_other',
+      metadata: {},
+    } as never);
+
+    const response = await POST(
+      signedRequest(
+        thinEvent('v1.checkout.session.completed', {
+          id: 'cs_clipsmart',
+          type: 'checkout.session',
+          url: '/v1/checkout/sessions/cs_clipsmart',
+        }),
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ received: true, result: 'ignored' });
+    expect(db.processStripeBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it('rejects a thin billing notification that has no related object', async () => {
+    const response = await POST(signedRequest(thinEvent('v1.checkout.session.completed', null)));
+    expect(response.status).toBe(400);
+    expect(db.processStripeBillingEvent).not.toHaveBeenCalled();
+    expect(stripe.checkout.sessions.retrieve).not.toHaveBeenCalled();
+  });
+
+  it('rejects a signed thin notification with the wrong secret', async () => {
+    const payload = thinEvent('v1.checkout.session.completed', {
+      id: 'cs_test_1',
+      type: 'checkout.session',
+      url: '/v1/checkout/sessions/cs_test_1',
+    });
+    const response = await POST(
+      new Request('http://localhost/api/stripe/webhook', {
+        method: 'POST',
+        headers: { 'stripe-signature': 't=1,v1=deadbeef' },
+        body: payload,
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(db.processStripeBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it('rejects an empty v1 signature without returning 500', async () => {
+    const response = await POST(
+      new Request('http://localhost/api/stripe/webhook', {
+        method: 'POST',
+        headers: { 'stripe-signature': `t=${Math.floor(Date.now() / 1000)},v1=` },
+        body: checkoutEvent(),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(db.processStripeBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it('maps a thin invoice.payment_failed notification onto the subscription', async () => {
+    vi.spyOn(stripe.invoices, 'retrieve').mockResolvedValue({
+      id: 'in_org_a',
+      object: 'invoice',
+      parent: {
+        type: 'subscription_details',
+        subscription_details: { subscription: 'sub_org_a' },
+        quote_details: null,
+      },
+    } as never);
+    vi.spyOn(stripe.subscriptions, 'retrieve').mockResolvedValue({
+      id: 'sub_org_a',
+      status: 'past_due',
+      customer: 'cus_org_a',
+      metadata: { organizationId: 'org-a', priceId: 'price_monthly_server' },
+      items: { data: [{ price: { id: 'price_monthly_server' } }] },
+    } as never);
+
+    const response = await POST(
+      signedRequest(
+        thinEvent(
+          'v1.invoice.payment_failed',
+          {
+            id: 'in_org_a',
+            type: 'invoice',
+            url: '/v1/invoices/in_org_a',
+          },
+          'evt_test_65InvoicePaymentFailedThinNotification0001',
+        ),
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(db.processStripeBillingEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventId: 'evt_test_65InvoicePaymentFailedThinNotification0001',
         eventType: 'invoice.payment_failed',
         plan: 'pro',
         stripeSubscriptionId: 'sub_org_a',
