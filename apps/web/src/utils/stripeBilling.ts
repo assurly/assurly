@@ -221,6 +221,126 @@ export async function cancelDuplicateLiveSubscriptions(
   return incoming.id === kept.id ? 'keep' : 'duplicate';
 }
 
+/**
+ * Snapshot parser in stripe@22 rejects a thin notification (`object: "v2.core.event"`)
+ * with a plain Error after the signature has already verified. That Error is not a
+ * StripeSignatureVerificationError, so the webhook route would otherwise return 500
+ * for every live thin delivery.
+ */
+export function isThinStripeEventPayload(body: string): boolean {
+  try {
+    const payload: unknown = JSON.parse(body);
+    return (
+      typeof payload === 'object' &&
+      payload !== null &&
+      'object' in payload &&
+      payload.object === 'v2.core.event'
+    );
+  } catch {
+    return false;
+  }
+}
+
+type HandledSnapshotType =
+  | 'checkout.session.completed'
+  | 'customer.subscription.updated'
+  | 'customer.subscription.deleted'
+  | 'invoice.payment_failed';
+
+/**
+ * stripe@22.2.2's EventNotification union does not include v1 billing thin events.
+ * The runtime parser still returns id, type, and related_object for them.
+ */
+export type StripeThinEventNotification = {
+  id: string;
+  type: string;
+  related_object: { id: string; type: string; url: string } | null;
+};
+
+/**
+ * The generated EventNotification union predates v1 billing thin events and is not
+ * uniform (`related_object` is absent on some variants). Read only the fields the
+ * runtime parser always provides.
+ */
+export function readThinStripeEventNotification(
+  notification: Stripe.V2.Core.EventNotification,
+): StripeThinEventNotification {
+  const candidate = notification as {
+    id: string;
+    type: string;
+    related_object?: { id?: unknown; type?: unknown; url?: unknown } | null;
+  };
+  const related = candidate.related_object;
+  const relatedObject =
+    related &&
+    typeof related.id === 'string' &&
+    related.id.length > 0 &&
+    typeof related.type === 'string' &&
+    typeof related.url === 'string'
+      ? { id: related.id, type: related.type, url: related.url }
+      : null;
+  return {
+    id: candidate.id,
+    type: candidate.type,
+    related_object: relatedObject,
+  };
+}
+
+function handledSnapshotType(thinType: string): HandledSnapshotType | null {
+  switch (thinType) {
+    case 'v1.checkout.session.completed':
+      return 'checkout.session.completed';
+    case 'v1.customer.subscription.updated':
+      return 'customer.subscription.updated';
+    case 'v1.customer.subscription.deleted':
+      return 'customer.subscription.deleted';
+    case 'v1.invoice.payment_failed':
+      return 'invoice.payment_failed';
+    default:
+      return null;
+  }
+}
+
+function snapshotEvent(id: string, type: HandledSnapshotType, resource: unknown): Stripe.Event {
+  return {
+    id,
+    object: 'event',
+    api_version: null,
+    created: 0,
+    livemode: false,
+    pending_webhooks: 0,
+    request: null,
+    type,
+    data: { object: resource },
+  } as Stripe.Event;
+}
+
+/**
+ * Thin notifications carry an id and a related object, not a snapshot.
+ * Checkout and subscription handlers re-fetch by id. Invoice payment failures
+ * read the subscription id off the invoice, so that invoice is retrieved here.
+ */
+export async function processThinStripeEvent(
+  stripe: Stripe,
+  db: DbAdapter,
+  notification: StripeThinEventNotification,
+): Promise<'processed' | 'duplicate' | 'ignored'> {
+  const snapshotType = handledSnapshotType(notification.type);
+  if (!snapshotType) return 'ignored';
+
+  const relatedId = notification.related_object?.id;
+  if (!relatedId) {
+    throw new StripeBillingValidationError('Thin event is missing its related object.');
+  }
+
+  const resource =
+    snapshotType === 'invoice.payment_failed'
+      ? await stripe.invoices.retrieve(relatedId)
+      : { id: relatedId };
+
+  return processStripeEvent(stripe, db, snapshotEvent(notification.id, snapshotType, resource));
+}
+
 export async function processStripeEvent(
   stripe: Stripe,
   db: DbAdapter,
