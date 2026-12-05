@@ -1,3 +1,4 @@
+import Stripe from 'stripe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ requireUser: vi.fn() }));
@@ -197,5 +198,64 @@ describe('shared API security layer', () => {
     const response = await route(new Request('https://app.assurly.example/api/test'));
     expect(response.status).toBe(500);
     expect(JSON.stringify(await response.json())).not.toContain('database-password');
+  });
+
+  function throwingRoute(error: Error) {
+    return secureRoute(
+      {
+        routeId: 'test:stripe',
+        auth: 'none',
+        query: emptyObjectSchema,
+        params: emptyObjectSchema,
+        body: emptyBodySchema,
+        bodyMode: 'none',
+        maxBodyBytes: 0,
+        rateLimit: { limit: 10, windowSeconds: 60 },
+      },
+      async () => {
+        throw error;
+      },
+    );
+  }
+
+  it('reports a rejected Stripe key as billing unavailable without leaking it', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const route = throwingRoute(
+      new Stripe.errors.StripeAuthenticationError({
+        message: 'Expired API Key provided: rk_live_***11NE0q',
+      }),
+    );
+
+    const response = await route(new Request('https://app.assurly.example/api/test'));
+    const body = await response.json();
+
+    expect(response.status).toBe(503);
+    expect(body.error.code).toBe('billing_unavailable');
+    expect(JSON.stringify(body)).not.toContain('rk_live');
+    const entry = JSON.parse(String(log.mock.calls.at(-1)?.[0]));
+    expect(entry).toMatchObject({ status: 503, errorType: 'StripeAuthenticationError' });
+    expect(entry.errorMessage).toContain('Expired API Key');
+    log.mockRestore();
+  });
+
+  it('reports a Stripe outage as billing unavailable', async () => {
+    const route = throwingRoute(
+      new Stripe.errors.StripeConnectionError({ message: 'socket hang up' }),
+    );
+
+    const response = await route(new Request('https://app.assurly.example/api/test'));
+
+    expect(response.status).toBe(503);
+    expect((await response.json()).error.code).toBe('billing_unavailable');
+  });
+
+  it('keeps Stripe request errors as internal errors', async () => {
+    const route = throwingRoute(
+      new Stripe.errors.StripeInvalidRequestError({ message: 'No such customer' }),
+    );
+
+    const response = await route(new Request('https://app.assurly.example/api/test'));
+
+    expect(response.status).toBe(500);
   });
 });

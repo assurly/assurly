@@ -196,8 +196,34 @@ function safeError(
   );
 }
 
+// Matched by the `type` Stripe sets on its errors, so routes that never touch
+// Stripe do not load the SDK. A rejected key (expired, revoked, missing
+// permission) and an unreachable Stripe both leave billing down, not broken.
+const STRIPE_UNAVAILABLE_ERRORS: ReadonlySet<string> = new Set([
+  'StripeAuthenticationError',
+  'StripePermissionError',
+  'StripeConnectionError',
+  'StripeAPIError',
+  'StripeRateLimitError',
+]);
+
+function stripeErrorType(error: unknown): string | undefined {
+  if (!(error instanceof Error) || !('type' in error) || typeof error.type !== 'string') {
+    return undefined;
+  }
+  return error.type.startsWith('Stripe') ? error.type : undefined;
+}
+
 function normalizeError(error: unknown): { status: number; code: string; message: string } {
   if (error instanceof ApiError) return error;
+  const stripeType = stripeErrorType(error);
+  if (stripeType && STRIPE_UNAVAILABLE_ERRORS.has(stripeType)) {
+    return {
+      status: 503,
+      code: 'billing_unavailable',
+      message: 'Billing is temporarily unavailable. Please try again in a few minutes.',
+    };
+  }
   if (error instanceof AuthenticationError) {
     return { status: 401, code: 'unauthorized', message: 'Authentication is required.' };
   }
@@ -361,7 +387,7 @@ export function secureRoute<Query, Body, Params = Record<string, never>>(
         method: request.method,
         status: normalized.status,
         durationMs: Date.now() - startedAt,
-        errorType: error instanceof Error ? error.name : 'UnknownError',
+        errorType: stripeErrorType(error) ?? (error instanceof Error ? error.name : 'UnknownError'),
         // The client only ever receives the sanitized `normalized.message`
         // (see safeError). For unexpected 5xx we additionally record the real
         // error server-side so failures are diagnosable instead of vanishing
